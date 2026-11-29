@@ -51,6 +51,13 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     private var activationTask: Task<Void, Never>?
     private var commandTask: Task<Void, Never>?
     private var moveTask: Task<Void, Never>?
+    /// Opens a bundled item without an accessible menu from the visible menu
+    /// bar, then returns it. Closing the shelf does not cancel it.
+    private var borrowTask: Task<Void, Never>?
+    private var borrowMoving = false
+    /// Apps whose popup toggles on the mouse-down that starts a native move.
+    private var mouseDownToggleApps: Set<pid_t> = []
+    private var isMovingNatively: Bool { moveTask != nil || borrowMoving }
     @Published var movingItemID: UInt32?
     @Published var shelfDraggedItemID: UInt32?
     @Published var shelfDropIndicatorX: CGFloat?
@@ -103,7 +110,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             MainActor.assumeIsolated {
                 if event.type == .leftMouseDown && event.modifierFlags.contains(.command) { return }
-                guard let self, self.moveTask == nil, self.shelfDraggedItemID == nil, !self.isPresentingBundledMenu, !self.triggerFrame.contains(NSEvent.mouseLocation),
+                guard let self, !self.isMovingNatively, self.shelfDraggedItemID == nil, !self.isPresentingBundledMenu, !self.triggerFrame.contains(NSEvent.mouseLocation),
                       !self.pointerIsInsidePopup() else { return }
                 self.hideShelf()
             }
@@ -111,7 +118,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             if event.type == .leftMouseDown || event.type == .rightMouseDown {
                 if let token = event.cgEvent?.getIntegerValueField(.eventSourceUserData), StatusItemMover.isMoveEvent(token) { return event }
-                if self?.moveTask != nil { return event }
+                if self?.isMovingNatively == true { return event }
             }
             if self?.shelfDraggedItemID != nil {
                 if event.type == .keyDown && event.keyCode == 53 { self?.cancelDrag() }
@@ -146,6 +153,24 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSettings()
         return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let borrowTask else { return .terminateNow }
+        // Put a borrowed item back in the bundle before the divider collapses.
+        borrowTask.cancel()
+        var replied = false
+        let reply = {
+            guard !replied else { return }
+            replied = true
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        Task { @MainActor in
+            await borrowTask.value
+            reply()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { MainActor.assumeIsolated { reply() } }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -271,7 +296,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     @objc private func toggle() {
-        guard moveTask == nil, !isGeneratedMoveClick else { return }
+        guard !isMovingNatively, !isGeneratedMoveClick else { return }
         if NSApp.currentEvent?.type == .rightMouseUp || NSEvent.modifierFlags.contains(.option) {
             showMenu()
             return
@@ -465,7 +490,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func handleNativeDrag(_ phase: StatusDragMonitor.Phase, at point: CGPoint, command: Bool) {
         if phase == .cancelled { cancelDrag(); moveTask?.cancel(); return }
-        guard moveTask == nil, shelfDraggedItemID == nil else { return }
+        guard !isMovingNatively, shelfDraggedItemID == nil else { return }
         let point = quartzPoint(point)
         // A keypress during the native drag cancels our drop handling. Reading
         // the aggregate counter catches Escape without observing typed keys.
@@ -659,14 +684,14 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func moveToMenuBar(_ item: MenuItem) {
-        guard moveTask == nil, let source = StatusWindow.current(item.id),
+        guard !isMovingNatively, let source = StatusWindow.current(item.id),
               let target = controlOnRow(of: source, divider: false) else { return }
         moveItem(source, beside: target, side: .right)
     }
 
     private func moveItem(_ item: StatusWindow, beside target: StatusWindow, side: StatusItemMover.Side,
                           afterMove: (() -> Void)? = nil) {
-        guard moveTask == nil else { return }
+        guard !isMovingNatively else { return }
         movingItemID = item.id
         trigger.button?.highlight(true)
         scanTask?.cancel()
@@ -729,6 +754,16 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
             guard let self, !Task.isCancelled, self.shelfPresented,
                   revision == self.shelfPresentationRevision else { return }
             if case .menu(let entries) = entries {
+                // Becoming active while the menu starts tracking cancels it at
+                // once, so a first click only flashed the menu. Finish
+                // activating before the menu opens.
+                if !NSApp.isActive {
+                    NSApp.activate(ignoringOtherApps: true)
+                    for _ in 0..<30 where !NSApp.isActive {
+                        do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                    }
+                    guard self.shelfPresented, revision == self.shelfPresentationRevision else { return }
+                }
                 self.isPresentingBundledMenu = true
                 let selected = self.bundledMenuPresenter.show(entries, at: anchor, in: content) { [weak self] entry in
                     guard let self else { return }
@@ -748,14 +783,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
                     self.hideShelf()
                 }
             } else if case .noMenu = entries {
-                let activation = await BundledMenuAccess.press(pid: item.sourcePID, frame: item.frame,
-                                                               anchor: quartzAnchor, display: quartzDisplay)
-                guard !Task.isCancelled else { return }
-                self.activePopupID = activation.windowID
-                if !activation.performed {
-                    self.message = "This app does not expose a menu or action that Menu Bar Bar can open while its icon is bundled."
-                    self.showSettings()
-                }
+                self.borrow(item, anchor: quartzAnchor, display: quartzDisplay)
             } else {
                 self.message = "This app’s menu is not available yet. Its icon has stayed bundled. Try opening it again."
                 self.showSettings()
@@ -763,8 +791,188 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    /// Apps without an accessible menu, such as Electron context menus and
+    /// custom popovers, open next to their off-screen item. Move the real item
+    /// beside the chevron, open it there, and return it once its popup closes.
+    private func borrow(_ item: MenuItem, anchor: CGRect, display: CGRect) {
+        let previous = borrowTask
+        // Stops waiting on an earlier borrowed item; its return still runs.
+        previous?.cancel()
+        hideShelf()
+        borrowTask = Task { [weak self] in
+            if let previous {
+                await previous.value
+                // Let the native row finish reflowing after that return.
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            await self.openBorrowed(item, anchor: anchor, display: display)
+        }
+    }
+
+    private func openBorrowed(_ item: MenuItem, anchor: CGRect, display: CGRect) async {
+        let logger = Logger(subsystem: "com.alfonsokim.tray", category: "Borrow")
+        guard let source = StatusWindow.current(item.id), source.pid == item.pid,
+              let chevron = controlOnRow(of: source, divider: false),
+              let divider = controlOnRow(of: source, divider: true) else {
+            await pressInPlace(item, anchor: anchor, display: display)
+            return
+        }
+        let row = StatusWindow.all().map { (id: $0.id, frame: $0.frame) }
+        let home = BorrowedItemPlacement.itemsRight(of: source.id, divider: divider.id, in: row)
+        // Popups already open before borrowing are not this activation's.
+        var popups = PopupBaseline(pid: item.sourcePID)
+        var movedOut = await moveBorrowed(source, beside: chevron, side: .right)
+        if !movedOut, !Task.isCancelled {
+            // A move can fail while the row is still settling. Try once more.
+            try? await Task.sleep(for: .milliseconds(300))
+            if let retry = StatusWindow.current(item.id), let chevron = controlOnRow(of: retry, divider: false) {
+                movedOut = await moveBorrowed(retry, beside: chevron, side: .right)
+            }
+        }
+        guard movedOut else {
+            // A failed move rolls back, but confirm the item is bundled before
+            // falling back to opening it where it is.
+            await returnBorrowed(item, home: home)
+            if !Task.isCancelled { await pressInPlace(item, anchor: anchor, display: display) }
+            return
+        }
+        // Some apps open or close their popup on any mouse-down, including the
+        // one that starts a native move. Remember them for the return trip.
+        let afterMove = popups.read()
+        if afterMove.any > 0 || afterMove.closedEarlier { mouseDownToggleApps.insert(item.sourcePID) }
+        var closed = false
+        let toggles = mouseDownToggleApps.contains(item.sourcePID)
+        if await openInPlace(item, popups: &popups, openedHidden: afterMove.any > 0 && afterMove.visible == 0,
+                             preferClick: toggles) {
+            var lifecycle = BorrowedPopupLifecycle()
+            while !Task.isCancelled {
+                let state = lifecycle.observe(popups: popups.read().visible, at: ProcessInfo.processInfo.systemUptime)
+                if state == .closed || state == .neverOpened {
+                    closed = state == .closed
+                    break
+                }
+                if NSRunningApplication(processIdentifier: item.sourcePID)?.isTerminated != false { break }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+            }
+        } else {
+            logger.notice("Borrowed item showed nothing visible")
+        }
+        if let shown = StatusWindow.current(item.id) {
+            if closed, toggles {
+                // The return move's mouse-down would reopen a toggling app's
+                // popup and leave it at the hidden position. Reopen it here
+                // instead, so the move closes it again.
+                try? await StatusItemMover.click(shown)
+            } else if !toggles, popups.read().visible > 0 {
+                // Interrupted while open, such as by opening another bundled
+                // item. Close it before it is stranded with the hidden item.
+                if !(await BundledMenuAccess.pressItem(pid: item.sourcePID, frame: shown.frame, within: 0.2)) {
+                    try? await StatusItemMover.click(shown)
+                }
+                for _ in 0..<12 where popups.read().visible > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            }
+        }
+        await returnBorrowed(item, home: home)
+        let left = popups.read().any
+        logger.notice("Borrow finished: closed=\(closed, privacy: .public) toggles=\(toggles, privacy: .public) popups left=\(left, privacy: .public)")
+    }
+
+    /// Opens a borrowed item at its visible position. AXPress first; apps that
+    /// only respond to the mouse get a click. If the move opened the popup at
+    /// the item's hidden position, a first click closes it and a second one
+    /// opens it where the user can see it.
+    private func openInPlace(_ item: MenuItem, popups: inout PopupBaseline, openedHidden: Bool,
+                             preferClick: Bool) async -> Bool {
+        func waitForVisible(_ seconds: Double, _ popups: inout PopupBaseline) async -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + seconds
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                if popups.read().visible > 0 { return true }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+            }
+            return false
+        }
+        guard !Task.isCancelled, let shown = StatusWindow.current(item.id) else { return false }
+        if !openedHidden, !preferClick, await BundledMenuAccess.pressItem(pid: item.sourcePID, frame: shown.frame),
+           await waitForVisible(0.8, &popups) { return true }
+        for attempt in 0..<(openedHidden ? 2 : 1) {
+            guard !Task.isCancelled, let current = StatusWindow.current(item.id) else { return false }
+            do { try await StatusItemMover.click(current) } catch { return false }
+            if await waitForVisible(attempt == 0 && openedHidden ? 0.4 : 0.8, &popups) { return true }
+        }
+        return false
+    }
+
+    /// Returns a borrowed item to its original slot: as far left of the
+    /// divider as the bundled items that were to its right. Hidden neighbours
+    /// report unreliable frames while dragging, while the divider stays partly
+    /// on screen, so the slot is measured from the divider.
+    private func returnBorrowed(_ item: MenuItem, home: [UInt32]) async {
+        // Runs in its own task, so cancelling the borrow never strands the item.
+        let returned = await Task { @MainActor [weak self] () -> Bool in
+            for attempt in 0..<2 {
+                guard let self else { return false }
+                guard let current = StatusWindow.current(item.id), current.pid == item.pid else { return true }
+                guard let divider = self.controlOnRow(of: current, divider: true) else { return false }
+                let row = StatusWindow.all().map { (id: $0.id, frame: $0.frame) }
+                let gap = BorrowedItemPlacement.gap(for: home, divider: divider.frame, in: row)
+                if StatusDragGeometry.isLeft(source: current.frame, of: divider.frame, gap: gap) { return true }
+                if await self.moveBorrowed(current, beside: divider, side: .left, leftGap: gap) { return true }
+                // An unconfirmed drop can still land inside the bundle, only
+                // in another hidden slot. That is better than moving it again.
+                if let moved = StatusWindow.current(item.id), moved.frame.maxX <= divider.frame.minX + 1,
+                   abs(moved.frame.midY - divider.frame.midY) < 3 {
+                    Logger(subsystem: "com.alfonsokim.tray", category: "Borrow")
+                        .notice("Borrowed item returned to a different hidden slot")
+                    return true
+                }
+                if attempt == 0 { try? await Task.sleep(for: .milliseconds(300)) }
+            }
+            return false
+        }.value
+        if !returned {
+            message = "Couldn’t return \(item.name) to the bundle. Use Arrange to put it back."
+            trigger.button?.toolTip = message
+        }
+    }
+
+    private func moveBorrowed(_ item: StatusWindow, beside target: StatusWindow, side: StatusItemMover.Side,
+                              leftGap: CGFloat? = nil) async -> Bool {
+        borrowMoving = true
+        movingItemID = item.id
+        scanTask?.cancel()
+        scanTask = nil
+        defer {
+            borrowMoving = false
+            movingItemID = nil
+            refresh()
+        }
+        do {
+            try await StatusItemMover.move(item, beside: target, side: side, leftGap: leftGap)
+            return true
+        } catch {
+            Logger(subsystem: "com.alfonsokim.tray", category: "Borrow")
+                .error("Borrow move failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// Fallback when the item cannot be moved: open it where it is and move a
+    /// custom popover under the shelf when the app allows it.
+    private func pressInPlace(_ item: MenuItem, anchor: CGRect, display: CGRect) async {
+        // Earlier moves can shift bundled items, so look the item up again.
+        let frame = StatusWindow.current(item.id)?.frame ?? item.frame
+        let activation = await BundledMenuAccess.press(pid: item.sourcePID, frame: frame,
+                                                       anchor: anchor, display: display)
+        activePopupID = activation.windowID
+        if !activation.performed {
+            message = "This app does not expose a menu or action that Menu Bar Bar can open while its icon is bundled."
+            showSettings()
+        }
+    }
+
     @objc func showSettings() {
-        guard moveTask == nil, !isGeneratedMoveClick else { return }
+        guard !isMovingNatively, !isGeneratedMoveClick else { return }
         refresh()
         if settings == nil {
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 500, height: 500), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)

@@ -45,7 +45,17 @@ enum StatusItemMover {
         }
     }
 
-    static func move(_ original: StatusWindow, beside target: StatusWindow, side: Side) async throws {
+    /// `leftGap` places the item that many points left of `target`, with the
+    /// release on that slot boundary. Off-screen neighbours report unreliable
+    /// frames while dragging, so a hidden slot is reached relative to a
+    /// partly visible target, such as the divider.
+    static func move(_ original: StatusWindow, beside target: StatusWindow, side: Side,
+                     leftGap: CGFloat? = nil) async throws {
+        let gap = side == .left ? leftGap : nil
+        func placed(_ item: CGRect, _ target: CGRect) -> Bool {
+            if let gap { return StatusDragGeometry.isLeft(source: item, of: target, gap: gap) }
+            return StatusDragGeometry.isBeside(source: item, target: target, onLeft: side == .left)
+        }
         guard AXIsProcessTrusted() else { throw Failure.permission }
         guard original.id != target.id,
               let item = StatusWindow.current(original.id), item.pid == original.pid,
@@ -53,7 +63,7 @@ enum StatusItemMover {
               let source = CGEventSource(stateID: .privateState) else { throw Failure.unavailable }
         guard abs(item.frame.midY - destination.frame.midY) < 3 else { throw Failure.unavailable }
         try Task.checkCancellation()
-        if StatusDragGeometry.isBeside(source: item.frame, target: destination.frame, onLeft: side == .left) { return }
+        if placed(item.frame, destination.frame) { return }
         let pointer = StatusMovePointer()
         guard pointer.start() else { throw Failure.permission }
         defer { pointer.finish(resuming: source) }
@@ -91,8 +101,12 @@ enum StatusItemMover {
             // A grabbed source can temporarily leave its normal row. Validate the
             // destination against the original row, then verify both after release.
             guard abs(liveTarget.frame.midY - destination.frame.midY) < 3 else { throw Failure.unavailable }
-            guard let releasePoint = StatusDragGeometry.releasePoint(grabPoint: grabPoint, draggedFrame: liveSource.frame,
-                                                                      target: liveTarget.frame, onLeft: side == .left) else { throw Failure.didNotMove }
+            let release = gap.map {
+                StatusDragGeometry.boundaryReleasePoint(grabPoint: grabPoint, draggedFrame: liveSource.frame,
+                                                        target: liveTarget.frame, gap: $0)
+            } ?? StatusDragGeometry.releasePoint(grabPoint: grabPoint, draggedFrame: liveSource.frame,
+                                                 target: liveTarget.frame, onLeft: side == .left)
+            guard let releasePoint = release else { throw Failure.didNotMove }
             end = releasePoint
             logger.notice("Native grab cursor y=\(grabPoint.y), icon center y=\(liveSource.frame.midY), release x=\(end.x) y=\(end.y)")
             logger.notice("Native horizontal grab cursor x=\(grabPoint.x), icon left=\(liveSource.frame.minX), width=\(liveSource.frame.width), target left=\(liveTarget.frame.minX), right=\(liveTarget.frame.maxX), wants left=\(side == .left)")
@@ -140,11 +154,39 @@ enum StatusItemMover {
         }
         delivery.stop()
         let succeeded = await Task { @MainActor in
-            await settled(item: item, target: destination, side: side)
+            await settled(item: item, target: destination, side: side, leftGap: gap)
         }.value
         try Task.checkCancellation()
         if succeeded { return }
         throw Failure.didNotMove
+    }
+
+    /// Clicks an on-screen status item, for apps that only react to the mouse
+    /// rather than to AXPress. The pointer is hidden and returned to where the
+    /// user left it, including any physical motion meanwhile.
+    static func click(_ original: StatusWindow) async throws {
+        guard AXIsProcessTrusted() else { throw Failure.permission }
+        guard let item = StatusWindow.current(original.id), item.pid == original.pid,
+              let source = CGEventSource(stateID: .privateState) else { throw Failure.unavailable }
+        let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
+        var displays: UInt32 = 0
+        guard CGGetDisplaysWithPoint(point, 0, nil, &displays) == .success, displays > 0 else { throw Failure.unavailable }
+        func event(_ type: CGEventType) -> CGEvent? {
+            guard let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                      mouseCursorPosition: point, mouseButton: .left) else { return nil }
+            event.setIntegerValueField(.eventSourceUserData, value: eventPrefix | Int64.random(in: 0...0x0000_FFFF_FFFF_FFFF))
+            return event
+        }
+        guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { throw Failure.unavailable }
+        let pointer = StatusMovePointer()
+        guard pointer.start() else { throw Failure.permission }
+        defer { pointer.finish(resuming: source) }
+        guard pointer.hide() else { throw Failure.unavailable }
+        try pointer.post(down)
+        // Always balance the press, even if the caller was cancelled.
+        try? await Task.sleep(for: .milliseconds(40))
+        try pointer.post(up)
+        try? await Task.sleep(for: .milliseconds(40))
     }
 
     private static func grabbed(item: StatusWindow, target: StatusWindow, down: CGEvent,
@@ -166,7 +208,7 @@ enum StatusItemMover {
         throw Failure.didNotMove
     }
 
-    private static func settled(item: StatusWindow, target: StatusWindow, side: Side?) async -> Bool {
+    private static func settled(item: StatusWindow, target: StatusWindow, side: Side?, leftGap: CGFloat? = nil) async -> Bool {
         var tracker = StatusMoveSettlement()
         for _ in 0..<25 {
             try? await Task.sleep(for: .milliseconds(40))
@@ -182,6 +224,7 @@ enum StatusItemMover {
                 // not a reason to keep the cursor hidden until the timeout.
                 guard let side else { return true }
                 guard let current, let destination else { return false }
+                if let leftGap { return StatusDragGeometry.isLeft(source: current.frame, of: destination.frame, gap: leftGap) }
                 return StatusDragGeometry.isBeside(source: current.frame, target: destination.frame,
                                                   onLeft: side == .left)
             }

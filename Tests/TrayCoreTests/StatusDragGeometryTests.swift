@@ -159,3 +159,19 @@ func nativeReleasePlacesTheWholeIconOnTheRequestedSide(width: Double) throws {
                                                 target: target, onLeft: true) == nil)
     }
 }
+
+@Test func boundaryReleaseTargetsAHiddenSlotRelativeToTheDivider() {
+    let divider = CGRect(x: -3830, y: 0, width: 5016, height: 39)
+    let dragged = CGRect(x: 1186, y: 19, width: 161, height: 39)
+    let point = StatusDragGeometry.boundaryReleasePoint(grabPoint: CGPoint(x: 1186, y: 19.5),
+                                                        draggedFrame: dragged, target: divider, gap: 106)
+    #expect(point?.x == -3936)
+    #expect(point.map { $0.y >= divider.minY && $0.y <= divider.maxY } == true)
+    #expect(StatusDragGeometry.boundaryReleasePoint(grabPoint: CGPoint(x: 1186, y: 19.5), draggedFrame: dragged,
+                                                    target: divider, gap: -1) == nil)
+    let placed = CGRect(x: -3910, y: 0, width: 161, height: 39)
+    #expect(StatusDragGeometry.isLeft(source: placed, of: CGRect(x: -3643, y: 0, width: 5016, height: 39), gap: 106))
+    #expect(!StatusDragGeometry.isLeft(source: placed, of: CGRect(x: -3643, y: 0, width: 5016, height: 39), gap: 30))
+    #expect(StatusDragGeometry.isLeft(source: CGRect(x: -38, y: 0, width: 38, height: 39),
+                                      of: CGRect(x: 0, y: 0, width: 20, height: 39), gap: 0))
+}

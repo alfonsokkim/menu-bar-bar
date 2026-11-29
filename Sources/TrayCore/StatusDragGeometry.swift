@@ -82,6 +82,19 @@ public enum StatusDragGeometry {
         return CGPoint(x: origin + min(draggedFrame.width, max(0, offset)), y: y)
     }
 
+    /// Release on the slot boundary `gap` points left of the target. Native
+    /// status bars insert a dropped item at the boundary nearest the pointer.
+    public static func boundaryReleasePoint(grabPoint: CGPoint, draggedFrame: CGRect,
+                                            target: CGRect, gap: CGFloat) -> CGPoint? {
+        guard gap >= 0, let y = releaseY(grabPoint: grabPoint, draggedFrame: draggedFrame, target: target) else { return nil }
+        return CGPoint(x: target.minX - gap, y: y)
+    }
+
+    /// The source ends `gap` points left of the target, on the same row.
+    public static func isLeft(source: CGRect, of target: CGRect, gap: CGFloat) -> Bool {
+        abs(source.midY - target.midY) < 3 && abs(source.maxX - (target.minX - gap)) <= 2
+    }
+
     public static func isBeside(source: CGRect, target: CGRect, onLeft: Bool) -> Bool {
         abs(source.midY - target.midY) < 3 &&
             abs(onLeft ? source.maxX - target.minX : source.minX - target.maxX) <= 2

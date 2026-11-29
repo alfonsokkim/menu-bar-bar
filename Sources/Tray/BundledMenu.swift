@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import TrayCore
 
 nonisolated struct MenuPathComponent: Sendable {
     let index: Int
@@ -147,7 +148,7 @@ enum BundledMenuAccess {
         }
         let before = Set(windows().compactMap { $0[kCGWindowNumber as String] as? UInt32 })
         guard let item = statusItem(pid: pid, expected: expected), !Task.isCancelled,
-              AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else {
+              BorrowedItemPlacement.pressWasDelivered(AXUIElementPerformAction(item, kAXPressAction as CFString).rawValue) else {
             return PopupActivation(performed: false, windowID: nil)
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.75
@@ -203,6 +204,85 @@ enum BundledMenuAccess {
     }
 }
 
+extension BundledMenuAccess {
+    /// Presses the original item once Accessibility reports it at `frame`,
+    /// which can lag briefly behind a native move.
+    @concurrent nonisolated static func pressItem(pid: pid_t, frame: CGRect, within limit: TimeInterval = 0.8) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        repeat {
+            guard !Task.isCancelled else { return false }
+            if let item = statusItem(pid: pid, expected: frame) {
+                // Long enough for ordinary apps to answer, short enough that a
+                // modal menu run from the press handler does not hold us up.
+                AXUIElementSetMessagingTimeout(item, 0.25)
+                return BorrowedItemPlacement.pressWasDelivered(
+                    AXUIElementPerformAction(item, kAXPressAction as CFString).rawValue)
+            }
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { return false }
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return false
+    }
+
+    /// On-screen menus, popovers and panels of `pid` above normal windows,
+    /// with their frames. Status windows themselves are excluded.
+    nonisolated static func popupWindows(pid: pid_t) -> [UInt32: CGRect] {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var result: [UInt32: CGRect] = [:]
+        for info in windows {
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  let id = info[kCGWindowNumber as String] as? UInt32,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer > 0,
+                  layer != Int(kCGStatusWindowLevel),
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds),
+                  frame.width >= 20, frame.height >= 20 else { continue }
+            result[id] = frame
+        }
+        return result
+    }
+}
+
+/// Tracks an app's popup windows against those open when borrowing began.
+/// Windows that close leave the baseline, so the same window reopening
+/// counts as new.
+struct PopupBaseline {
+    let pid: pid_t
+    private var ids: Set<UInt32>
+
+    init(pid: pid_t) {
+        self.pid = pid
+        ids = Set(BundledMenuAccess.popupWindows(pid: pid).keys)
+    }
+
+    struct Reading {
+        /// New popups anywhere, including at a bundled item's hidden position.
+        var any = 0
+        /// New popups the user can see on a display.
+        var visible = 0
+        /// A popup open at the baseline has since closed.
+        var closedEarlier = false
+    }
+
+    mutating func read() -> Reading {
+        let current = BundledMenuAccess.popupWindows(pid: pid)
+        var reading = Reading()
+        reading.closedEarlier = !ids.isSubset(of: current.keys)
+        ids.formIntersection(current.keys)
+        let displays = NSScreen.screens.compactMap { screen -> CGRect? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return nil }
+            return CGDisplayBounds(id)
+        }
+        for (id, frame) in current where !ids.contains(id) {
+            reading.any += 1
+            if displays.contains(where: { $0.intersection(frame).width >= 20 && $0.intersection(frame).height >= 20 }) {
+                reading.visible += 1
+            }
+        }
+        return reading
+    }
+}
+
 final class BundledMenuPresenter: NSObject {
     private final class Command: NSObject {
         let handler: () -> Void
@@ -246,7 +326,6 @@ final class BundledMenuPresenter: NSObject {
         self.menu = menu
         guard let window = view.window else { self.menu = nil; return false }
         let point = view.convert(window.convertPoint(fromScreen: CGPoint(x: anchor.minX, y: anchor.minY)), from: nil)
-        NSApp.activate(ignoringOtherApps: true)
         let selected = menu.popUp(positioning: nil, at: point, in: view)
         self.menu = nil
         // AppKit can deliver the selected item's action after tracking ends.
