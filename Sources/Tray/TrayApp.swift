@@ -291,6 +291,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         animatesShelf = NSApp.currentEvent?.type != .keyDown && NSApp.currentEvent?.type != .keyUp
         // Capture the current space before opening, so the first frame follows
         // fullscreen backdrops as well as the desktop. Reuse the icon cache.
+        WallpaperBackdrop.invalidateScrim()
         layoutShelf(shelf)
         // Layout can synchronously update a retained SwiftUI host. Publish the
         // new revision only once that work is finished and opening can begin.

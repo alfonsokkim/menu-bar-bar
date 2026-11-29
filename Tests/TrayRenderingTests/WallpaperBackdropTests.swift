@@ -180,3 +180,18 @@ import Testing
     #expect(MenuBarGeometry.statusArea(menuBar: menuBar,
         titles: [CGRect(x: -10, y: 0, width: 40, height: 39)], targetBar: menuBar) == nil)
 }
+
+@MainActor @Test func scrimWindowMatchesOnlyThisDisplaysUnderbelly() {
+    let display = CGRect(x: -1800, y: -89, width: 1800, height: 1169)
+    func window(_ owner: String, _ name: String, _ frame: CGRect) -> [String: Any] {
+        [kCGWindowOwnerName as String: owner, kCGWindowName as String: name,
+         kCGWindowBounds as String: frame.dictionaryRepresentation]
+    }
+    let other = window("Window Server", "underbelly", CGRect(x: 0, y: 0, width: 1920, height: 91))
+    let impostor = window("Some App", "underbelly", CGRect(x: -1800, y: -89, width: 1800, height: 99))
+    let menuBar = window("Window Server", "Menubar", CGRect(x: -1800, y: -89, width: 1800, height: 39))
+    let scrim = window("Window Server", "underbelly", CGRect(x: -1800, y: -89, width: 1800, height: 99))
+    #expect(WallpaperBackdrop.scrimWindow(in: [other, impostor, menuBar], display: display) == nil)
+    #expect(WallpaperBackdrop.scrimWindow(in: [other, impostor, menuBar, scrim], display: display) ==
+            CGRect(x: -1800, y: -89, width: 1800, height: 99))
+}
