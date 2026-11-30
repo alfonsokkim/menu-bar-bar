@@ -54,10 +54,13 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     /// Opens a bundled item without an accessible menu from the visible menu
     /// bar, then returns it. Closing the shelf does not cancel it.
     private var borrowTask: Task<Void, Never>?
-    private var borrowMoving = false
+    /// Borrows still running, including one waiting for an earlier return.
+    private var activeBorrows = 0
+    /// A move awaited by its caller, such as a borrow or revealing a new item.
+    private var awaitedMoveActive = false
     /// Apps whose popup toggles on the mouse-down that starts a native move.
     private var mouseDownToggleApps: Set<pid_t> = []
-    private var isMovingNatively: Bool { moveTask != nil || borrowMoving }
+    private var isMovingNatively: Bool { moveTask != nil || awaitedMoveActive }
     @Published var movingItemID: UInt32?
     @Published var shelfDraggedItemID: UInt32?
     @Published var shelfDropIndicatorX: CGFloat?
@@ -77,6 +80,17 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     private var sources: [SourceItem] = []
     private var sourceTransitionItems: [MenuItem] = []
     private var triggerFrame = CGRect.zero
+    /// Status items seen so far, so a newly launched app's icon can be moved
+    /// out of the bundle instead of appearing hidden in it.
+    private var newItems = NewStatusItemTracker(
+        known: UserDefaults.standard.stringArray(forKey: TrayController.knownItemsKey),
+        alsoKnown: UserDefaults.standard.stringArray(forKey: "shelfItemOrder") ?? [])
+    private var revealTask: Task<Void, Never>?
+    private var launchCheckTask: Task<Void, Never>?
+    private var newItemsWaitingSince: TimeInterval?
+    /// New items left in the bundle, marked in the shelf until it is next opened.
+    @Published var newItemKeys: Set<String> = []
+    @Published var revealsNewItems = UserDefaults.standard.object(forKey: TrayController.revealNewItemsKey) as? Bool ?? true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         trigger = NSStatusBar.system.statusItem(withLength: 28)
@@ -141,6 +155,9 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         notifications.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.hideShelf(animated: false) }
         })
+        notifications.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleNewItemChecks() }
+        })
         menuOwnerObservation = NSWorkspace.shared.observe(\.menuBarOwningApplication) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 self?.menuTitleUnsupportedOwner = nil
@@ -184,6 +201,8 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         activationTask?.cancel()
         commandTask?.cancel()
         moveTask?.cancel()
+        revealTask?.cancel()
+        launchCheckTask?.cancel()
         timer?.invalidate()
         menuBarVisibilityTimer?.invalidate()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
@@ -261,6 +280,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
                 self.scanTask = nil
                 self.isRefreshing = false
                 self.updateItems()
+                self.checkForNewItems()
             }
         }
         updateItems()
@@ -416,6 +436,11 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         activePopupID = nil
         guard panel?.isVisible == true || shelfPresented else { return }
         guard shelfPresented || !animated else { return }
+        if shelfPresented && !newItemKeys.isEmpty {
+            // The user has now seen the new icons in the shelf.
+            newItemKeys.subtract(items.map(\.orderKey))
+            updateNewItemBadge()
+        }
         shelfPresentationRevision += 1
         animatesShelf = animated
         shelfIsAnimating = animated
@@ -799,7 +824,9 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         // Stops waiting on an earlier borrowed item; its return still runs.
         previous?.cancel()
         hideShelf()
+        activeBorrows += 1
         borrowTask = Task { [weak self] in
+            defer { self?.activeBorrows -= 1 }
             if let previous {
                 await previous.value
                 // Let the native row finish reflowing after that return.
@@ -822,12 +849,12 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         let home = BorrowedItemPlacement.itemsRight(of: source.id, divider: divider.id, in: row)
         // Popups already open before borrowing are not this activation's.
         var popups = PopupBaseline(pid: item.sourcePID)
-        var movedOut = await moveBorrowed(source, beside: chevron, side: .right)
+        var movedOut = await moveAndWait(source, beside: chevron, side: .right)
         if !movedOut, !Task.isCancelled {
             // A move can fail while the row is still settling. Try once more.
             try? await Task.sleep(for: .milliseconds(300))
             if let retry = StatusWindow.current(item.id), let chevron = controlOnRow(of: retry, divider: false) {
-                movedOut = await moveBorrowed(retry, beside: chevron, side: .right)
+                movedOut = await moveAndWait(retry, beside: chevron, side: .right)
             }
         }
         guard movedOut else {
@@ -917,7 +944,7 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
                 let row = StatusWindow.all().map { (id: $0.id, frame: $0.frame) }
                 let gap = BorrowedItemPlacement.gap(for: home, divider: divider.frame, in: row)
                 if StatusDragGeometry.isLeft(source: current.frame, of: divider.frame, gap: gap) { return true }
-                if await self.moveBorrowed(current, beside: divider, side: .left, leftGap: gap) { return true }
+                if await self.moveAndWait(current, beside: divider, side: .left, leftGap: gap) { return true }
                 // An unconfirmed drop can still land inside the bundle, only
                 // in another hidden slot. That is better than moving it again.
                 if let moved = StatusWindow.current(item.id), moved.frame.maxX <= divider.frame.minX + 1,
@@ -936,14 +963,14 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func moveBorrowed(_ item: StatusWindow, beside target: StatusWindow, side: StatusItemMover.Side,
-                              leftGap: CGFloat? = nil) async -> Bool {
-        borrowMoving = true
+    private func moveAndWait(_ item: StatusWindow, beside target: StatusWindow, side: StatusItemMover.Side,
+                             leftGap: CGFloat? = nil, category: String = "Borrow") async -> Bool {
+        awaitedMoveActive = true
         movingItemID = item.id
         scanTask?.cancel()
         scanTask = nil
         defer {
-            borrowMoving = false
+            awaitedMoveActive = false
             movingItemID = nil
             refresh()
         }
@@ -951,8 +978,8 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
             try await StatusItemMover.move(item, beside: target, side: side, leftGap: leftGap)
             return true
         } catch {
-            Logger(subsystem: "com.alfonsokim.tray", category: "Borrow")
-                .error("Borrow move failed: \(error.localizedDescription, privacy: .public)")
+            Logger(subsystem: "com.alfonsokim.tray", category: category)
+                .error("Move failed: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }
@@ -1018,6 +1045,134 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     @objc private func arrangeFromMenu() { arrange() }
+}
+
+// MARK: - New status items
+
+/// macOS adds a new status item at the left end of the menu bar, inside the
+/// hidden bundle. Move such items beside the chevron, so a new app's icon is
+/// visible and the user decides whether to bundle it.
+extension TrayController {
+    static let knownItemsKey = "knownStatusItems"
+    static let revealNewItemsKey = "revealNewStatusItems"
+
+    private enum NewItemReveal { case revealed, failed, gone }
+
+    func setRevealsNewItems(_ enabled: Bool) {
+        revealsNewItems = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.revealNewItemsKey)
+    }
+
+    /// Apps often create their status item a little after launching. Look
+    /// again over the next few seconds instead of waiting for the next scan.
+    private func scheduleNewItemChecks() {
+        launchCheckTask?.cancel()
+        launchCheckTask = Task { [weak self] in
+            for delay in [600, 900, 1500, 2000] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Moving now would disturb the user or another move. Check again later.
+    private var newItemsMustWait: Bool {
+        shelfPresented || shelfIsAnimating || panel?.isVisible == true || isMovingNatively ||
+            shelfDraggedItemID != nil || nativeDrag != nil || isPresentingBundledMenu || activeBorrows > 0 ||
+            NSEvent.pressedMouseButtons != 0
+    }
+
+    /// Runs after each Accessibility scan: learns the row's items and
+    /// reveals the new ones that macOS placed in the bundle.
+    private func checkForNewItems() {
+        guard accessibilityAccess, revealTask == nil, !newItemsMustWait,
+              let frame = MenuItems.frame(of: divider.button?.window, title: "Tray.Divider") else { return }
+        let sightings = MenuItems.rowItems(divider: frame, sources: sources).map { item in
+            // Arrange shows the whole row, so nothing there is hidden.
+            let bundled = item.isBundled && !isArranging
+            let saved = bundled && !newItems.isKnown(item.key) &&
+                MenuItems.hasSavedPosition(bundle: item.bundle, title: item.window.title)
+            return StatusItemSighting(key: item.key, windowID: item.window.id, isBundled: bundled, hasSavedPosition: saved)
+        }
+        let ready = newItems.observe(sightings, at: ProcessInfo.processInfo.systemUptime)
+        defer { saveKnownItems() }
+        guard !ready.isEmpty else { newItemsWaitingSince = nil; return }
+        guard revealsNewItems else {
+            for item in ready {
+                newItems.markKnown(item.key)
+                newItemKeys.insert(item.key)
+            }
+            updateNewItemBadge()
+            return
+        }
+        // Moving borrows the pointer for a moment. Prefer a pause in the
+        // user's mouse movement, without postponing it indefinitely.
+        let now = ProcessInfo.processInfo.systemUptime
+        let waitingSince = newItemsWaitingSince ?? now
+        newItemsWaitingSince = waitingSince
+        let idle = min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved),
+                       CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel))
+        guard idle >= 0.3 || now - waitingSince >= 6 else { return }
+        newItemsWaitingSince = nil
+        revealNewItems(ready)
+    }
+
+    private func revealNewItems(_ ready: [StatusItemSighting]) {
+        let logger = Logger(subsystem: "com.alfonsokim.tray", category: "NewItems")
+        revealTask = Task { [weak self] in
+            defer { self?.revealTask = nil }
+            for (index, item) in ready.enumerated() {
+                guard let self, !Task.isCancelled else { return }
+                if index > 0 { try? await Task.sleep(for: .milliseconds(250)) }
+                // Anything still waiting is found again by the next scan.
+                if index > 0, self.newItemsMustWait || self.isArranging { break }
+                switch await self.reveal(item.windowID) {
+                case .revealed:
+                    self.newItems.markKnown(item.key)
+                    logger.notice("Revealed new menu bar item \(item.key, privacy: .public)")
+                case .failed:
+                    // Never leave a new icon both hidden and unmarked.
+                    self.newItems.markKnown(item.key)
+                    self.newItemKeys.insert(item.key)
+                    self.updateNewItemBadge()
+                    logger.error("Couldn't reveal new menu bar item \(item.key, privacy: .public); marked new in the bundle")
+                case .gone:
+                    break
+                }
+                self.saveKnownItems()
+            }
+        }
+    }
+
+    /// Moves a bundled item beside the chevron, trying once more if the row
+    /// was still settling.
+    private func reveal(_ id: CGWindowID) async -> NewItemReveal {
+        for attempt in 0..<2 {
+            guard let item = StatusWindow.current(id) else { return .gone }
+            guard let divider = controlOnRow(of: item, divider: true),
+                  let target = controlOnRow(of: item, divider: false) else { break }
+            if item.frame.minX >= divider.frame.maxX - 1 { return .revealed }
+            if await moveAndWait(item, beside: target, side: .right, category: "NewItems") { return .revealed }
+            // An unconfirmed drop can still land on the visible side.
+            if let moved = StatusWindow.current(id), let divider = controlOnRow(of: moved, divider: true),
+               moved.frame.minX >= divider.frame.maxX - 1 { return .revealed }
+            if attempt == 0 { try? await Task.sleep(for: .milliseconds(300)) }
+        }
+        return StatusWindow.current(id) == nil ? .gone : .failed
+    }
+
+    private func saveKnownItems() {
+        guard newItems.needsSave else { return }
+        UserDefaults.standard.set(newItems.known, forKey: Self.knownItemsKey)
+        newItems.didSave()
+    }
+
+    private func updateNewItemBadge() {
+        chevron.setBadge(!newItemKeys.isEmpty)
+        trigger.button?.toolTip = newItemKeys.isEmpty
+            ? "Menu Bar Bar. Click to open, right-click for options."
+            : "Menu Bar Bar. New menu bar icons are in the bundle. Click to open, right-click for options."
+    }
 }
 
 final class ShelfPanel: NSPanel {

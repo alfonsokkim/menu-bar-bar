@@ -220,3 +220,49 @@ enum MenuItems {
         NSWorkspace.shared.open(url)
     }
 }
+
+/// A status item on the divider's row, identified through its source app.
+struct RowStatusItem {
+    let window: StatusWindow
+    let bundle: String
+    let key: String
+    /// Left of the divider, so in the bundle.
+    let isBundled: Bool
+}
+
+extension MenuItems {
+    /// Items on the divider's row that their app exposes through
+    /// Accessibility. Tahoe hosts every status window in Control Center, so
+    /// the owning app comes from the matching Accessibility frame.
+    static func rowItems(divider: CGRect, sources: [SourceItem]) -> [RowStatusItem] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        var occurrences: [String: Int] = [:]
+        return StatusWindow.all()
+            .filter {
+                abs($0.frame.minY - divider.minY) < 2 && $0.frame.width > 0 && $0.frame.width < 500 &&
+                    $0.frame.height >= 16 && $0.frame.height <= 64
+            }
+            .sorted { $0.frame.minX < $1.frame.minX }
+            .compactMap { window in
+                guard let source = sources.first(where: {
+                          abs($0.frame.midX - window.frame.midX) < 3 && abs($0.frame.midY - window.frame.midY) < 3
+                      }),
+                      source.pid != own,
+                      let bundle = NSRunningApplication(processIdentifier: source.pid)?.bundleIdentifier else { return nil }
+                let pair = "\(bundle)\n\(window.title)"
+                let occurrence = occurrences[pair, default: 0]
+                occurrences[pair] = occurrence + 1
+                return RowStatusItem(window: window, bundle: bundle,
+                                     key: ShelfOrder.identity(bundle: bundle, title: window.title, occurrence: occurrence),
+                                     isBundled: TrayGeometry.belongsInTray(item: window.frame, divider: divider))
+            }
+    }
+
+    /// AppKit saves where a status item was placed in its app's defaults,
+    /// under its autosave name, which Tahoe uses as the window title.
+    /// Sandboxed apps keep their defaults elsewhere and report no position.
+    static func hasSavedPosition(bundle: String, title: String) -> Bool {
+        guard !title.isEmpty else { return false }
+        return CFPreferencesCopyAppValue("NSStatusItem Preferred Position \(title)" as CFString, bundle as CFString) != nil
+    }
+}

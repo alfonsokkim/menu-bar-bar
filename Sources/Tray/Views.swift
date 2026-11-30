@@ -67,8 +67,18 @@ struct ShelfView: View {
                                         value: [item.id: geometry.frame(in: .named("Shelf"))])
                                 }
                             }
-                            .help(item.name + (item.isLiveImage ? "" : " (waiting for the native menu bar icon)"))
-                            .accessibilityLabel(item.name)
+                            .overlay(alignment: .topTrailing) {
+                                if controller.newItemKeys.contains(item.orderKey) {
+                                    Circle().fill(Color.accentColor)
+                                        .frame(width: 5, height: 5)
+                                        .padding(.top, 4).padding(.trailing, 3)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .help(item.name + (controller.newItemKeys.contains(item.orderKey) ? " (new)" : "")
+                                  + (item.isLiveImage ? "" : " (waiting for the native menu bar icon)"))
+                            .accessibilityLabel(item.name + (controller.newItemKeys.contains(item.orderKey) ? ", new" : ""))
                             .accessibilityIdentifier("menu-item-\(item.id)")
                             .contextMenu {
                                 Button("Open menu") { controller.activate(item) }
@@ -201,8 +211,12 @@ struct SetupView: View {
             }
 
             HStack {
-                Toggle("Open at login", isOn: Binding(get: { SMAppService.mainApp.status == .enabled }, set: { controller.setLaunchAtLogin($0) }))
-                    .toggleStyle(.checkbox).font(.system(size: 12))
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Open at login", isOn: Binding(get: { SMAppService.mainApp.status == .enabled }, set: { controller.setLaunchAtLogin($0) }))
+                    Toggle("Show new menu bar icons", isOn: Binding(get: { controller.revealsNewItems }, set: { controller.setRevealsNewItems($0) }))
+                        .help("Icons from newly opened apps appear beside the chevron. When off, they go into the bundle, marked as new.")
+                }
+                .toggleStyle(.checkbox).font(.system(size: 12))
                 Spacer()
                 Button(controller.isArranging && !controller.items.isEmpty ? "Open bundle" : "Preview") { controller.previewShelf() }
                 Button(controller.isArranging ? "Collapse into Menu Bar Bar" : "Done") { controller.finishSetup() }

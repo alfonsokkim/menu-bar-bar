@@ -5,6 +5,8 @@ import TrayCore
 /// Lives inside the native button so it follows menu-bar visibility and clicks.
 final class ChevronView: NSView {
     private let strokes = CAShapeLayer()
+    /// Marks new menu bar icons waiting in the bundle.
+    private let badge = CALayer()
 
     init() {
         super.init(frame: CGRect(x: 0, y: 0, width: 18, height: 18))
@@ -15,6 +17,10 @@ final class ChevronView: NSView {
         strokes.lineCap = .round
         strokes.lineJoin = .round
         layer?.addSublayer(strokes)
+        badge.frame = CGRect(x: 14, y: 13, width: 4, height: 4)
+        badge.cornerRadius = 2
+        badge.isHidden = true
+        layer?.addSublayer(badge)
         setAccessibilityElement(false)
         updateStrokeColor()
         setOpen(false, animated: false)
@@ -32,6 +38,7 @@ final class ChevronView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         strokes.contentsScale = window?.backingScaleFactor ?? 2
+        badge.contentsScale = window?.backingScaleFactor ?? 2
         updateStrokeColor()
     }
 
@@ -54,11 +61,19 @@ final class ChevronView: NSView {
         strokes.add(morph, forKey: "direction")
     }
 
+    func setBadge(_ shown: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        badge.isHidden = !shown
+        CATransaction.commit()
+    }
+
     private func updateStrokeColor() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             strokes.strokeColor = NSColor.labelColor.cgColor
+            badge.backgroundColor = NSColor.controlAccentColor.cgColor
             CATransaction.commit()
         }
     }
