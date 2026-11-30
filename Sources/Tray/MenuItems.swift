@@ -240,7 +240,9 @@ extension MenuItems {
         return StatusWindow.all()
             .filter {
                 abs($0.frame.minY - divider.minY) < 2 && $0.frame.width > 0 && $0.frame.width < 500 &&
-                    $0.frame.height >= 16 && $0.frame.height <= 64
+                    $0.frame.height >= 16 && $0.frame.height <= 64 &&
+                    // The temporary copy macOS shows while an icon is dragged.
+                    $0.title != "System Status Item Clone"
             }
             .sorted { $0.frame.minX < $1.frame.minX }
             .compactMap { window in
