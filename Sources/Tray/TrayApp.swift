@@ -422,7 +422,8 @@ final class TrayController: NSObject, NSApplicationDelegate, ObservableObject {
         if !screenAccess {
             wallpaper = nil
         } else if refreshWallpaper || wallpaper?.frame.contains(panelFrame) != true {
-            wallpaper = WallpaperBackdrop.snapshot(for: panelFrame, screen: screen)
+            wallpaper = WallpaperBackdrop.snapshot(for: panelFrame, screen: screen,
+                                                   panel: shelf.isVisible ? CGWindowID(shelf.windowNumber) : nil)
         }
     }
 

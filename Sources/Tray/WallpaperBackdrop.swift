@@ -41,7 +41,9 @@ enum WallpaperBackdrop {
         CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
     }
 
-    static func snapshot(for shelf: CGRect, screen: NSScreen) -> WallpaperSnapshot? {
+    /// `panel` is the shelf's own window while it is on screen, so live
+    /// captures of the menu bar can leave it out.
+    static func snapshot(for shelf: CGRect, screen: NSScreen, panel: CGWindowID? = nil) -> WallpaperSnapshot? {
         guard let primaryTop = NSScreen.screens.first?.frame.maxY else { return nil }
         let display = quartzFrame(screen.frame, primaryTop: primaryTop)
         let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -53,14 +55,99 @@ enum WallpaperBackdrop {
                                    CGWindowListOption.optionIncludingWindow.rawValue, id,
                                    CGWindowImageOption.bestResolution.rawValue)?.takeRetainedValue(),
               StatusIconCache.hasVisiblePixels(image) else { return nil }
+        let top = screen.frame.maxY - frame.maxY
+        let rowHeight = frame.height / CGFloat(image.height)
         // The wallpaper window excludes the menu bar scrim that the compositor
         // draws over it. Recreate that scrim so the shelf matches its edges.
-        if let scrim = scrim(in: windows, display: display, wallpaper: id),
-           let shaded = applying(scrim, to: image, top: screen.frame.maxY - frame.maxY,
-                                 rowHeight: frame.height / CGFloat(image.height)) {
-            return WallpaperSnapshot(image: shaded, frame: frame)
+        let scrim = scrim(in: windows, display: display, wallpaper: id)
+        var result = image
+        if let scrim, let scrimmed = applying(scrim, to: result, top: top, rowHeight: rowHeight) {
+            result = scrimmed
         }
-        return WallpaperSnapshot(image: image, frame: frame)
+        if let shaded = matchingMenuBarShade(result, top: top, rowHeight: rowHeight, display: display,
+                                             windows: windows, wallpaper: id, scrim: scrim, panel: panel) {
+            result = shaded
+        }
+        return WallpaperSnapshot(image: result, frame: frame)
+    }
+
+    // MARK: Window shadows in the menu bar
+
+    /// Windows touching the menu bar cast shadows up into its lower rows,
+    /// which the wallpaper capture lacks. Use the displayed pixels for the
+    /// part of the shelf inside the menu bar, and carry the shade of the bar's
+    /// last row down through the body, so the seam and the flared corners
+    /// meet the bar at the same brightness.
+    private static func matchingMenuBarShade(_ image: CGImage, top: CGFloat, rowHeight: CGFloat, display: CGRect,
+                                             windows: [[String: Any]], wallpaper: CGWindowID,
+                                             scrim: MenuBarScrim?, panel: CGWindowID?) -> CGImage? {
+        let isWallpaper = windows.contains {
+            ($0[kCGWindowNumber as String] as? CGWindowID) == wallpaper &&
+            ($0[kCGWindowName as String] as? String) != "Fullscreen Backdrop"
+        }
+        guard isWallpaper, let capture, rowHeight > 0,
+              let bar = MenuBarGeometry.window(in: windows, display: display),
+              top >= 0, top <= bar.frame.height else { return nil }
+        let barHeight = bar.frame.height
+        let below = belowReference(bar: bar.id, panel: panel, windows: windows)
+        let options = CGWindowImageOption.bestResolution.rawValue
+        let width = image.width
+        // Captures shorter than a point return the whole screen, so read a
+        // two point strip at the bar's bottom. Its last pixel row holds the
+        // dark outline of windows that start under the bar, which the shelf
+        // hides; the row above it is the reference.
+        let strip: CGFloat = 2
+        let stripRows = Int((strip / rowHeight).rounded())
+        let edge = CGRect(x: display.minX, y: display.minY + barHeight - strip, width: display.width, height: strip)
+        guard stripRows >= 2,
+              let shownEdge = capture(edge, CGWindowListOption.optionOnScreenBelowWindow.rawValue, below, options)?
+                .takeRetainedValue(),
+              let rawEdge = capture(edge, CGWindowListOption.optionIncludingWindow.rawValue, wallpaper, options)?
+                .takeRetainedValue(),
+              shownEdge.width == width, shownEdge.height == stripRows,
+              rawEdge.width == width, rawEdge.height == stripRows,
+              let shownPixels = RGBAPixels(shownEdge, width: width, height: stripRows),
+              let rawPixels = RGBAPixels(rawEdge, width: width, height: stripRows),
+              let pixels = RGBAPixels(image, width: width, height: image.height) else { return nil }
+        scrim?.apply(to: rawPixels.data, width: width, height: stripRows, bytesPerRow: rawPixels.bytesPerRow,
+                     top: barHeight - strip, rowHeight: rowHeight)
+        let reference = stripRows - 2
+        let radius = Int((6 / rowHeight).rounded())
+        let factors = MenuBarShade.factors(shown: shownPixels.data + reference * shownPixels.bytesPerRow,
+                                           raw: rawPixels.data + reference * rawPixels.bytesPerRow, width: width,
+                                           rows: 1, bytesPerRow: rawPixels.bytesPerRow, radius: radius)
+        let joinRows = min(pixels.height, max(0, Int(((barHeight - top) / rowHeight).rounded())))
+        if !MenuBarShade.isNeutral(factors) {
+            MenuBarShade.apply(factors, to: pixels.data, width: width, rows: joinRows..<pixels.height,
+                               bytesPerRow: pixels.bytesPerRow)
+        }
+        // Inside the bar, show exactly what the display shows there, minus
+        // the outline row, which repeats the reference row instead.
+        if joinRows >= 2 {
+            let join = CGRect(x: display.minX, y: display.minY + top, width: display.width,
+                              height: CGFloat(joinRows) * rowHeight)
+            if let shownJoin = capture(join, CGWindowListOption.optionOnScreenBelowWindow.rawValue, below, options)?
+                .takeRetainedValue(),
+               shownJoin.width == width, shownJoin.height == joinRows,
+               let joinPixels = RGBAPixels(shownJoin, width: width, height: joinRows) {
+                for row in 0..<joinRows {
+                    let source = min(row, joinRows - 2)
+                    (pixels.data + row * pixels.bytesPerRow)
+                        .update(from: joinPixels.data + source * joinPixels.bytesPerRow, count: width * 4)
+                }
+            }
+        }
+        return pixels.context.makeImage()
+    }
+
+    /// Captures below this window include everything under the menu bar but
+    /// neither the bar's own titles nor the shelf panel, whichever is lower.
+    private static func belowReference(bar: CGWindowID, panel: CGWindowID?, windows: [[String: Any]]) -> CGWindowID {
+        guard let panel,
+              let barIndex = windows.firstIndex(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == bar }),
+              let panelIndex = windows.firstIndex(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == panel }),
+              panelIndex > barIndex else { return bar }
+        return panel
     }
 
     // MARK: Menu bar scrim
